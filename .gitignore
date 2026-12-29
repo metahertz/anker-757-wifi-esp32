@@ -3,3 +3,6 @@
 *.bin
 logs/
 .venv/
+
+# keep the deployed controller firmware image tracked despite the *.bin ignore
+!custom-anker-firmware/controller-patch/*.bin
