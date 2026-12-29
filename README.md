@@ -10,6 +10,12 @@ Remote monitoring for the Anker 757 PowerHouse (1229 Wh) portable power station,
 
 ## What you get
 
+Full remote **monitoring** with no changes to the station, plus optional remote **control** once the station's controller firmware is patched. The custom firmware, the exact differences, dependencies and flashing steps are documented in **[CUSTOM-FIRMWARE.md](CUSTOM-FIRMWARE.md)**.
+
+### Without firmware changes (monitoring only)
+
+Add the ESP32 to the UART header and read the controller's telemetry. The ESP32 never drives the station's RX line, so the station runs exactly as shipped:
+
 - Battery %, remaining and full capacity (mAh and Wh), pack voltage, current, power, time to empty or full.
 - Cell temperatures (9 NTC sensors), MOSFET temperature, highest and lowest cell voltage.
 - Decoded system status flags: eco mode, AC output (actual vs requested), 12 V car output, USB-A and USB-C outputs, DC/solar input, AC charging, LCD on, LED light-bar mode, battery full, and per-channel NTC over-temperature (OTP) flags.
@@ -18,7 +24,17 @@ Remote monitoring for the Anker 757 PowerHouse (1229 Wh) portable power station,
 - A web dashboard at `http://anker757.local/`, a JSON endpoint at `/api/state`, and firmware updates over Wi-Fi.
 - Home Assistant MQTT auto-discovery, with everything grouped under one device, "Anker 757 PowerHouse".
 
-Monitoring only for now: the ESP32 never drives the station's RX line.
+### With firmware changes (monitoring + control)
+
+Patch the station's STM32 controller over SWD — see **[CUSTOM-FIRMWARE.md](CUSTOM-FIRMWARE.md)** — to add a command parser, and the ESP32 can drive the station as well as read it:
+
+- Toggle **AC output** on/off.
+- Toggle the **LCD**.
+- Cycle the **LED light bar**, and trigger the **SOS** pattern.
+- Turn **Eco mode** on and off.
+- **Ping** the controller as a health check (replies `RX_OK`).
+- Exposed three ways: buttons and toggles on the web dashboard, an HTTP API (`POST /api/control?cmd=…`), and Home Assistant switches (AC, Eco) and buttons (LCD, LED, SOS, ping) over MQTT.
+- Not available on this unit: the 12 V car output command (hardware fault) and AC output frequency switching (50/60 Hz is region-fixed).
 
 ## Hardware
 
