@@ -2,7 +2,8 @@
 // Anker 757 PowerHouse (1229Wh) monitoring firmware for ESP32-S3-Zero
 //
 // Station 5-pin header: station TX -> GPIO1 (115200 8N1 plain-text BMS log),
-// station RX -> GPIO2 (left as input, never driven), WIFI CTR1/CTR2 -> GPIO4/5 (inputs).
+// station RX -> GPIO2 (input unless TX is explicitly enabled; disabled at every boot),
+// WIFI CTR1/CTR2 -> GPIO4/5 (always high-impedance inputs).
 // Publishes to Home Assistant via MQTT discovery and serves a local dashboard.
 // Wi-Fi / MQTT settings are entered through the "Anker757-Setup" captive portal.
 
@@ -21,12 +22,13 @@
 #include <esp_arduino_version.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <driver/gpio.h>
 
-static const char *FW_VERSION = "1.1.3";
+static const char *FW_VERSION = "1.4.1";
 
 // ---------------- pins ----------------
 static const int PIN_STATION_TX = 1;   // ESP32 RX <- station TX
-static const int PIN_STATION_RX = 2;   // station RX: keep as input
+static const int PIN_STATION_RX = 2;   // station RX <- ESP32 TX, only when enabled
 static const int PIN_CTR1 = 4;
 static const int PIN_CTR2 = 5;
 static const int PIN_BOOT = 0;
@@ -41,10 +43,7 @@ static const char *MDNS_NAME = "anker757";
 #ifndef ANKER_WIFI_TX_POWER
 #define ANKER_WIFI_TX_POWER WIFI_POWER_8_5dBm
 #endif
-#ifndef ANKER_WIFI_DIAG_SSID
-#define ANKER_WIFI_DIAG_SSID ""  // optional extra SSID to report in scan diagnostics
-#endif
-static const char *WIFI_DIAG_SSID = ANKER_WIFI_DIAG_SSID;
+static const char *WIFI_DIAG_SSID = "HANOSSID";
 
 // ---------------- config ----------------
 Preferences prefs;
@@ -66,7 +65,7 @@ WiFiManagerParameter pUser("mqtt_user", "MQTT user (optional)", "", 64);
 WiFiManagerParameter pPass("mqtt_pass", "MQTT password (optional)", "", 64, "type='password'");
 WiFiManagerParameter pName("dev_name", "Device / topic name", "anker757", 32);
 
-String topicBase, topicState, topicAvail;
+String topicBase, topicState, topicAvail, topicCmd;
 String chipId;
 const char *mqttStateText();
 
@@ -82,10 +81,13 @@ struct ExtraState {
   long invTemp[3] = {0, 0, 0};
   char invStatus[64] = "";
   uint32_t invCode[4] = {0, 0, 0, 0};
-  long eventNum = 0;
+  long eventNum = 0;          // legacy: printed digits read as decimal (unchanged since v1.x)
+  uint32_t eventSysSta = 0;   // v1.3.0: SysEvent=%0x is hex and is a SysSta snapshot
   char eventTag[97] = "";
   uint32_t eventUptime = 0, eventCount = 0;
   long carVout = 0;
+  bool haveInvOtp = false;
+  int invOtp = 0;             // "inv OTP:%d" (0/1) = invStatusCode word0 & 0x80 = SysSta bit 26
   uint32_t errorCount = 0;
   ErrorEntry errors[ERR_N];
   int errHead = 0, errCount = 0;
@@ -284,18 +286,37 @@ int parseExtraLine(const String &l) {
     return 1;
   }
   if ((p = afterKey(l, "SysEvent="))) {
-    if (!isdigit((unsigned char)*p)) return 0;
-    long n;
-    if (!strictDec(p, n)) return 0;
+    // Printed with %0x: the number is hexadecimal, and it is the full SysSta snapshot
+    // at the moment the event fired (not an event code). v1.2.1 read it as decimal,
+    // which happened to look right only while no A-F digits appeared.
+    if (!isxdigit((unsigned char)*p)) return 0;
+    const char *tokStart = p;
+    while (isxdigit((unsigned char)*p)) p++;
     if (*p && *p != ' ' && *p != '\t') return 0;
+    String tok = String(tokStart).substring(0, (unsigned int)(p - tokStart));
+    if (tok.length() > 8) return 0;
+    uint32_t snap = (uint32_t)strtoul(tok.c_str(), nullptr, 16);
+    // legacy last_event_num: decimal reading of the digits (same as before for 0-9 digits)
+    long n = strtol(tok.c_str(), nullptr, 10);
+    bool allDec = true;
+    for (size_t i = 0; i < tok.length(); i++) if (!isdigit((unsigned char)tok[i])) allDec = false;
+    if (!allDec) n = (long)snap;
     String tag = String(p);
     tag.trim();
     if (tag.length() >= sizeof ex.eventTag) return 0;
     ex.eventNum = n;
+    ex.eventSysSta = snap;
     strlcpy(ex.eventTag, tag.c_str(), sizeof ex.eventTag);
     ex.eventUptime = millis() / 1000;
     ex.eventCount++;
     ex.haveEvent = true;
+    return 1;
+  }
+  if ((p = afterKey(l, "inv OTP:"))) {
+    long n;
+    if (!strictDec(p, n) || !restEmpty(p)) return 0;
+    ex.invOtp = n ? 1 : 0;
+    ex.haveInvOtp = true;
     return 1;
   }
   if ((p = afterKey(l, "carVout:"))) {
@@ -401,6 +422,100 @@ bool parseStationLine(const String &l) {
   return false;
 }
 
+// ---------------- v1.3.0: decodes recovered from the controller firmware (Jul 13 2022) ----------------
+// SysSta:0x%X [%d]  hex = 32-bit status bitfield; [%d] = auto-standby countdown in seconds (reset to 120 while active).
+//   b0 0x1 bms_comm_fault | b1 0x2 dc_solar_input | b2 0x4 car_12v_output | b3 0x8 usbc_output
+//   b4 0x10 usba_output (on by default) | b5 0x20 ac_output | b6 0x40 ac_charging | b7 0x80 car_requested
+//   b8 0x100 ac_requested | b9 0x200 lcd_on | b10-11 0xC00 led_bar_mode (0..3) | b12 0x1000 always-set flag (NOT AC frequency; this unit's Hz is region-fixed, long-press is a no-op)
+//   b13 0x2000 eco_mode | b15 0x8000 ntc_otp_car_dc | b16 0x10000 ntc_otp_usbc0 | b17 0x20000 ntc_otp_usbc1
+//   b18 0x40000 ntc_otp_dc_mppt | b19 0x80000 ntc_otp_system_fan | b22 0x400000 ntc_otp_ch7 | b23 0x800000 battery_full
+//   b25 0x2000000 fw_version_display | b26 0x4000000 inverter_otp
+//   Idle 0x1010 = b4 + b12 only.
+// SysEvent=%0x <tag>: the hex value is a SysSta snapshot at the event, not an event code.
+// ERROR:%d %d: first = current error code, second = previous error code.
+// SOC = %d %d: first = displayed (LCD) SOC %, second = raw BMS SOC % (SMBus reg 0x64).
+// invTemp:[%d %d %d]: tenths of degC (already divided by 10 below).
+// invStatusCode: only word0 & 0x80 (inverter OTP) is interpreted by the controller; "inv OTP:%d" reports it.
+// NTC=[ch:temp flag]: trailing flag = over-temperature tripped on that channel (0/1).
+// T0/T1/T2/T4 = BMS SMBus regs 0x50-0x53 in degC (no T3: reg 0x53's label is literally "T4"). Mos = MOSFET temp, degC.
+// bmsChg(0x71)/bmsDis(0x72) stay raw hex: their bits are only decoded inside the BMS MCU.
+struct SysBit { uint32_t mask; const char *key; };
+static const SysBit SYS_BITS[] = {
+  {0x0000001, "bms_comm_fault"},
+  {0x0000002, "dc_solar_input"},
+  {0x0000004, "car_12v_output"},
+  {0x0000008, "usbc_output"},
+  {0x0000010, "usba_output"},
+  {0x0000020, "ac_output_b5"},
+  {0x0000040, "ac_charging"},
+  {0x0000080, "car_requested"},
+  {0x0000100, "ac_requested"},
+  {0x0000200, "lcd_on"},
+  {0x0001000, "ac_freq_60hz"},   // always set; NOT a live 50/60Hz indicator (region-fixed unit)
+  {0x0002000, "eco_mode"},
+  {0x0008000, "ntc_otp_car_dc"},
+  {0x0010000, "ntc_otp_usbc0"},
+  {0x0020000, "ntc_otp_usbc1"},
+  {0x0040000, "ntc_otp_dc_mppt"},
+  {0x0080000, "ntc_otp_system_fan"},
+  {0x0400000, "ntc_otp_ch7"},
+  {0x0800000, "battery_full"},
+  {0x2000000, "fw_version_display"},
+  {0x4000000, "inverter_otp"},
+};
+static const int SYS_BITS_N = sizeof SYS_BITS / sizeof SYS_BITS[0];
+
+String sysHexOf(uint32_t v) {
+  char b[12];
+  snprintf(b, sizeof b, "0x%lX", (unsigned long)v);
+  return String(b);
+}
+
+void addBool(String &j, const char *k, bool have, bool v);
+void addInt(String &j, const char *k, bool have, long v);
+// adds "prefix<key>":bool for each named bit, plus led_bar_mode, of a SysSta value
+void addSysBits(String &j, const char *prefix, bool have, uint32_t v) {
+  for (int i = 0; i < SYS_BITS_N; i++) {
+    const char *bk = !strcmp(SYS_BITS[i].key, "ac_output_b5") ? "ac_output" : SYS_BITS[i].key;
+    String k = String(prefix) + bk;
+    addBool(j, k.c_str(), have, (v & SYS_BITS[i].mask) != 0); j += ",";
+  }
+  String k = String(prefix) + "led_bar_mode";
+  addInt(j, k.c_str(), have, (long)((v >> 10) & 0x3)); j += ",";
+}
+
+const char *errorMeaning(long code) {
+  switch (code) {
+    case 0: return "none";
+    case 1: return "DC Vin OV/UV";
+    case 2: return "DC Iin OC";
+    case 3: return "USB-A Vout";
+    case 4: return "USB-A Iout OC";
+    case 5: return "PD0 Vout";
+    case 6: return "PD1 Vout";
+    case 7: return "PD0 Iout";
+    case 8: return "PD1 Iout";
+    case 9: return "12V Car Vout fault";
+    case 10: return "12V Car Iout OC";
+    case 22: return "I2C dev4";
+    case 23: return "I2C dev0/1 (PD)";
+    case 24: return "I2C dev5 (BMS)";
+    case 28: return "HAL init";
+    case 29: return "NMI";
+    case 30: return "HardFault";
+    case 31: return "MemManage";
+    case 32: return "BusFault";
+    case 33: return "UsageFault";
+    case 34: return "DC/MPPT sustained fault";
+    default: return nullptr;
+  }
+}
+String errorMeaningText(long code) {
+  const char *m = errorMeaning(code);
+  if (m) return String(m);
+  return "unknown (" + String(code) + ")";
+}
+
 // derived
 bool ecoOn() { return st.haveSys && (st.sysSta & 0x2000); }
 float packV() { return st.packMv / 1000.0f; }
@@ -422,15 +537,214 @@ float timeToFullH() {
   return (float)need / (float)st.currMa;
 }
 
+// ---------------- station transmit (volatile; always disabled at boot) ----------------
+bool stationTxEnabled = false;
+String stationEol = "crlf";
+bool replyWindow = false;
+uint32_t lastStationTxMs = 0;
+bool linePossibleReply = false;
+uint32_t lineReplyMs = 0;
+uint32_t lineLastByteMs = 0;
+static const size_t TX_MAX_BYTES = 256;
+
+String preciseStamp() {
+  char ms[8];
+  snprintf(ms, sizeof ms, ".%03lu", (unsigned long)(millis() % 1000));
+  return stamp() + ms;
+}
+
+int hexNibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+String bytesHex(const String &data) {
+  String o;
+  o.reserve(data.length() * 3);
+  for (size_t i = 0; i < data.length(); i++) {
+    char b[4];
+    snprintf(b, sizeof b, i ? " %02X" : "%02X", (unsigned)(unsigned char)data[i]);
+    o += b;
+  }
+  return o;
+}
+
+String escapedBytes(const String &data) {
+  String o;
+  for (size_t i = 0; i < data.length(); i++) {
+    unsigned char c = (unsigned char)data[i];
+    if (c == '\r') o += "\\r";
+    else if (c == '\n') o += "\\n";
+    else if (c == '\t') o += "\\t";
+    else if (c == '\\') o += "\\\\";
+    else if (c >= 0x20 && c < 0x7f) o += (char)c;
+    else {
+      char b[5];
+      snprintf(b, sizeof b, "\\x%02X", (unsigned)c);
+      o += b;
+    }
+  }
+  return o;
+}
+
+const char *eolBytes(const String &eol) {
+  if (eol == "crlf") return "\r\n";
+  if (eol == "lf") return "\n";
+  if (eol == "cr") return "\r";
+  if (eol == "none") return "";
+  return nullptr;
+}
+
+void releaseStationTx() {
+  // Disable the output driver first so detaching the UART cannot glitch the line low.
+  gpio_output_disable((gpio_num_t)PIN_STATION_RX);
+  pinMode(PIN_STATION_RX, INPUT);  // detaches only Serial1 TX; Serial1 RX remains active
+  stationTxEnabled = false;
+}
+
+bool setStationTx(bool on) {
+  if (on == stationTxEnabled) return true;
+  if (on) {
+    if (!Serial1 || !Serial1.setPins(-1, PIN_STATION_RX, -1, -1)) {
+      releaseStationTx();
+      Serial.println("TX error: could not enable GPIO2");
+      return false;
+    }
+    stationTxEnabled = true;
+  } else {
+    Serial1.flush();
+    releaseStationTx();
+  }
+  Serial.println(stationTxEnabled ? "TX enabled: GPIO2, 115200 8N1, idle high"
+                                  : "TX disabled: GPIO2 is a high-impedance input");
+  return true;
+}
+
+bool inReplyWindow(uint32_t now) {
+  if (replyWindow && (uint32_t)(now - lastStationTxMs) > 2000) replyWindow = false;
+  return replyWindow;
+}
+
+void readStation();
+
+struct TxResult {
+  int code = 200;
+  String sentHex;
+  String error;
+};
+
+TxResult txError(int code, const char *message) {
+  TxResult r;
+  r.code = code;
+  r.error = message;
+  return r;
+}
+
+TxResult sendStationBytes(const String &data, const String *displayText = nullptr) {
+  if (!stationTxEnabled) return txError(409, "TX is disabled; enable TX first");
+  if (!data.length()) return txError(400, "Nothing to send");
+  // Process bytes already received before this send so they are not tagged as replies.
+  readStation();
+  lastStationTxMs = millis();
+  replyWindow = true;
+  Serial1.write((const uint8_t *)data.c_str(), data.length());
+  Serial1.flush();
+  TxResult r;
+  r.sentHex = bytesHex(data);
+  Serial.print("TX> ");
+  Serial.print(escapedBytes(data));
+  Serial.print(" | ");
+  Serial.println(r.sentHex);
+  String shown = displayText ? escapedBytes(*displayText) : escapedBytes(data);
+  if (!shown.length()) shown = escapedBytes(data);
+  pushRing(rawLog, RAW_N, rawHead, rawCount, preciseStamp() + "  >> " + shown);
+  return r;
+}
+
+TxResult sendStationText(const String &text, const String &eol) {
+  if (!stationTxEnabled) return txError(409, "TX is disabled; enable TX first");
+  if (text.length() > TX_MAX_BYTES) return txError(400, "Text is too long (maximum 256 bytes)");
+  const char *ending = eolBytes(eol);
+  if (!ending) return txError(400, "Invalid eol; use crlf, lf, cr or none");
+  String data = text;
+  data += ending;
+  return sendStationBytes(data, &text);
+}
+
+TxResult sendStationHex(const String &hex) {
+  if (!stationTxEnabled) return txError(409, "TX is disabled; enable TX first");
+  String data;
+  size_t i = 0;
+  while (i < hex.length()) {
+    char c = hex[i];
+    if (isspace((unsigned char)c) || c == ',') { i++; continue; }
+    size_t end = i;
+    while (end < hex.length() && !isspace((unsigned char)hex[end]) && hex[end] != ',') end++;
+    if (end - i >= 2 && hex[i] == '0' && (hex[i + 1] == 'x' || hex[i + 1] == 'X')) i += 2;
+    if (i == end || ((end - i) % 2) != 0) return txError(400, "Invalid hex; use byte pairs such as 68 65 6C 70");
+    for (; i < end; i += 2) {
+      int hi = hexNibble(hex[i]), lo = hexNibble(hex[i + 1]);
+      if (hi < 0 || lo < 0) return txError(400, "Invalid hex; use byte pairs such as 68 65 6C 70");
+      if (data.length() >= TX_MAX_BYTES) return txError(400, "Hex data is too long (maximum 256 bytes)");
+      data += (char)((hi << 4) | lo);
+    }
+  }
+  if (!data.length()) return txError(400, "No hex bytes supplied");
+  return sendStationBytes(data);
+}
+
+// ---------------- station control commands ----------------
+// 4-byte frame [0xAA,0x55,CMD,CMD^0xFF]. Auto-enables TX if it is disabled.
+// NOTE: command 0x01 (12V car output) is intentionally omitted (hardware fault ERROR:9).
+struct ControlCmd { uint8_t code; const char *id; const char *name; };
+static const ControlCmd CONTROL_CMDS[] = {
+  {0x00, "ping",    "Ping station"},
+  {0x02, "ac",      "AC output toggle"},
+  {0x03, "lcd",     "LCD toggle"},
+  {0x04, "eco_on",  "Eco on"},
+  {0x05, "eco_off", "Eco off"},
+  {0x06, "led",     "LED bar cycle"},
+  {0x07, "sos",     "LED SOS"},
+};
+static const size_t CONTROL_CMD_N = sizeof(CONTROL_CMDS) / sizeof(CONTROL_CMDS[0]);
+
+TxResult sendControlCmd(uint8_t code) {
+  if (!stationTxEnabled && !setStationTx(true)) return txError(500, "Could not enable TX");
+  char frame[4] = { (char)0xAA, (char)0x55, (char)code, (char)(code ^ 0xFF) };
+  String data;
+  data.reserve(4);
+  for (int i = 0; i < 4; i++) data += frame[i];
+  return sendStationBytes(data);
+}
+
 void handleLine(const String &raw) {
   String l = cleanLine(raw);
-  if (!l.length()) return;
+  bool binary = false;
+  if (linePossibleReply) {
+    for (size_t i = 0; i < raw.length(); i++) {
+      unsigned char c = (unsigned char)raw[i];
+      if (c == '\r' && i + 1 == raw.length()) continue;
+      if (c == 0 || (c < 0x20 && c != '\t' && c != '\r') || c >= 0x80) { binary = true; break; }
+    }
+  }
+  // Keep otherwise invisible binary replies, but still ignore ordinary empty lines.
+  bool binaryOnly = !l.length() && binary;
+  if (!l.length() && !binaryOnly) return;
   totalLines++;
   lastAnyMs = millis();
-  pushRing(rawLog, RAW_N, rawHead, rawCount, stamp() + "  " + l);
+  String tag;
+  if (linePossibleReply) {
+    if (binary) tag += " [hex " + bytesHex(raw) + "]";
+    tag += " [possible reply +" + String((unsigned long)lineReplyMs) + " ms]";
+  }
+  String shown = binaryOnly ? escapedBytes(raw) : l;
+  pushRing(rawLog, RAW_N, rawHead, rawCount, preciseStamp() + "  " + shown + tag);
   Serial.print("RX  ");
-  Serial.println(l);
-  if (parseStationLine(l)) {
+  Serial.print(shown);
+  Serial.println(tag);
+  if (l.length() && parseStationLine(l)) {
     validLines++;
     lastValidMs = millis();
     cycleDirty = true;
@@ -438,24 +752,45 @@ void handleLine(const String &raw) {
     if (l.startsWith("FullCap")) cycles++;
   } else {
     unknownLines++;
-    pushRing(unkLog, UNK_N, unkHead, unkCount, stamp() + "  " + l);
+    pushRing(unkLog, UNK_N, unkHead, unkCount, preciseStamp() + "  " + shown + tag);
     Serial.print("??  unknown line: ");
-    Serial.println(l);
+    Serial.print(shown);
+    Serial.println(tag);
   }
+}
+
+void clearStationLine() {
+  lineBuf = "";
+  lineOverflow = false;
+  linePossibleReply = false;
+  lineReplyMs = 0;
 }
 
 void readStation() {
   while (Serial1.available()) {
     char c = (char)Serial1.read();
+    uint32_t now = millis();
+    if (inReplyWindow(now)) {
+      if (!linePossibleReply) lineReplyMs = now - lastStationTxMs;
+      linePossibleReply = true;
+    }
+    lineLastByteMs = now;
     if (c == '\n') {
       if (!lineOverflow) handleLine(lineBuf);
-      lineBuf = "";
-      lineOverflow = false;
+      clearStationLine();
     } else {
       if (lineBuf.length() < 240) lineBuf += c;
       else lineOverflow = true;
     }
   }
+  // Debug consoles may return a prompt without a newline, or binary data.
+  // Only flush unterminated data when it was received as a possible reply.
+  if (linePossibleReply && (lineBuf.length() || lineOverflow) &&
+      (uint32_t)(millis() - lineLastByteMs) >= 300) {
+    if (!lineOverflow) handleLine(lineBuf);
+    clearStationLine();
+  }
+  inReplyWindow(millis());
 }
 
 // ---------------- JSON ----------------
@@ -496,10 +831,11 @@ String hexToDec(uint32_t v) {
 
 String buildStateJson(bool withLogs) {
   String j;
-  j.reserve(withLogs ? 10000 : 3200);
+  j.reserve(withLogs ? 14000 : 6400);
   j += "{";
   addInt(j, "soc", st.haveSoc, st.soc); j += ",";
   addInt(j, "soc_raw2", st.haveSoc2, st.soc2); j += ",";
+  addInt(j, "soc_bms_raw", st.haveSoc2, st.soc2); j += ",";   // alias: raw BMS SOC % (SMBus 0x64)
   addInt(j, "full_cap_mah", st.haveFull, st.fullCap); j += ",";
   addInt(j, "remain_cap_mah", st.haveRemain, st.remainCap); j += ",";
   addInt(j, "pack_mv", st.haveVolt, st.packMv); j += ",";
@@ -513,6 +849,7 @@ String buildStateJson(bool withLogs) {
   addNum(j, "time_to_empty_h", tte >= 0, tte, 2); j += ",";
   addNum(j, "time_to_full_h", ttf >= 0, ttf, 2); j += ",";
   addStr(j, "battery", st.haveBatt, String(st.battery)); j += ",";
+  // bmsChg / bmsDis: raw BMS SMBus regs 0x71 / 0x72, bits decoded only in the BMS MCU
   addInt(j, "bms_chg", st.haveChg, st.bmsChg); j += ",";
   addInt(j, "bms_dis", st.haveDis, st.bmsDis); j += ",";
   addBool(j, "bms_chg_on", st.haveChg, st.bmsChg != 0); j += ",";
@@ -520,6 +857,7 @@ String buildStateJson(bool withLogs) {
   addStr(j, "syssta", st.haveSys, sysHex()); j += ",";
   addInt(j, "syssta_dec", st.haveSys, (long)st.sysSta); j += ",";
   addInt(j, "syssta_num", st.haveSysNum, st.sysNum); j += ",";
+  addInt(j, "standby_countdown_s", st.haveSysNum, st.sysNum); j += ",";   // [%d] = auto-standby countdown, s
   addBool(j, "eco", st.haveSys, ecoOn()); j += ",";
   addInt(j, "min_t", st.haveMinT, st.minT); j += ",";
   addInt(j, "max_t", st.haveMaxT, st.maxT); j += ",";
@@ -546,6 +884,15 @@ String buildStateJson(bool withLogs) {
     char k[10]; snprintf(k, sizeof k, "ntc%d", i);
     addInt(j, k, st.haveNtc[i], st.ntc[i]); j += ",";
   }
+  {
+    bool anyNtc = false, anyTrip = false;
+    for (int i = 0; i < 9; i++) {
+      char k[16]; snprintf(k, sizeof k, "ntc%d_otp", i);
+      addBool(j, k, st.haveNtc[i], st.ntcFlag[i] != 0); j += ",";
+      if (st.haveNtc[i]) { anyNtc = true; if (st.ntcFlag[i]) anyTrip = true; }
+    }
+    addBool(j, "ntc_otp_any", anyNtc, anyTrip); j += ",";
+  }
   for (int i = 0; i < 3; i++) {
     char k[16]; snprintf(k, sizeof k, "inv_temp_%d", i + 1);
     addNum(j, k, ex.haveInvTemp, ex.invTemp[i] / 10.0, 1); j += ",";
@@ -558,11 +905,15 @@ String buildStateJson(bool withLogs) {
     j += "\"" + String(k) + "\":" + (ex.haveInvStatus ? hexToDec(ex.invCode[i]) : String("null")) + ",";
   }
   addStr(j, "last_event", ex.haveEvent, lastEventText()); j += ",";
+  addStr(j, "last_event_syssta", ex.haveEvent, sysHexOf(ex.eventSysSta)); j += ",";
+  addInt(j, "last_event_syssta_dec", ex.haveEvent, (long)ex.eventSysSta); j += ",";
+  addSysBits(j, "last_event_", ex.haveEvent, ex.eventSysSta);
   addInt(j, "last_event_num", ex.haveEvent, ex.eventNum); j += ",";
   addStr(j, "last_event_tag", ex.haveEvent, String(ex.eventTag)); j += ",";
   addInt(j, "last_event_uptime_s", ex.haveEvent, (long)ex.eventUptime); j += ",";
   addInt(j, "event_count", true, (long)ex.eventCount); j += ",";
   addInt(j, "car_vout", ex.haveCar, ex.carVout); j += ",";
+  addBool(j, "inv_otp", ex.haveInvOtp, ex.invOtp != 0); j += ",";
   bool haveErr = ex.errCount > 0;
   const ErrorEntry *le = haveErr ? recentError(0) : nullptr;
   addStr(j, "last_error", haveErr, haveErr ? errorText(*le) : String("")); j += ",";
@@ -570,10 +921,23 @@ String buildStateJson(bool withLogs) {
   addInt(j, "last_error_detail", haveErr, haveErr ? le->detail : 0); j += ",";
   addInt(j, "last_error_uptime_s", haveErr, haveErr ? (long)le->uptime : 0); j += ",";
   addInt(j, "error_count", true, (long)ex.errorCount); j += ",";
-  addBool(j, "ac_output", st.haveSys, (st.sysSta & 0x0100) != 0); j += ",";
+  // ERROR:%d %d = current error, previous error
+  addInt(j, "error_code", haveErr, haveErr ? le->code : 0); j += ",";
+  addInt(j, "error_prev", haveErr, haveErr ? le->detail : 0); j += ",";
+  addStr(j, "error_text", haveErr, haveErr ? errorMeaningText(le->code) : String("")); j += ",";
+  addStr(j, "error_prev_text", haveErr, haveErr ? errorMeaningText(le->detail) : String("")); j += ",";
+  addBool(j, "error_active", haveErr, haveErr && le->code != 0); j += ",";
+  // v1.3.0: AC output is SysSta bit 5 (0x20). Bit 8 (0x100) is "AC requested"; it was used here up to v1.2.1.
+  addBool(j, "ac_output", st.haveSys, (st.sysSta & 0x0020) != 0); j += ",";
   addBool(j, "syssta_bit5", st.haveSys, (st.sysSta & 0x0020) != 0); j += ",";
   addBool(j, "car_output", st.haveSys, (st.sysSta & 0x0080) != 0); j += ",";
   addBool(j, "syssta_bit2", st.haveSys, (st.sysSta & 0x0004) != 0); j += ",";
+  // decoded SysSta bits (flat keys)
+  for (int i = 0; i < SYS_BITS_N; i++) {
+    if (!strcmp(SYS_BITS[i].key, "ac_output_b5")) continue;   // published as ac_output above
+    addBool(j, SYS_BITS[i].key, st.haveSys, (st.sysSta & SYS_BITS[i].mask) != 0); j += ",";
+  }
+  addInt(j, "led_bar_mode", st.haveSys, (long)((st.sysSta >> 10) & 0x3)); j += ",";
   bool stale = dataStale();
   addBool(j, "stale", true, stale); j += ",";
   addBool(j, "data_ok", true, !stale); j += ",";
@@ -601,7 +965,10 @@ String buildStateJson(bool withLogs) {
   j += "}";
 
   if (withLogs) {
-    j += ",\"raw\":[";
+    j += ",\"tx\":{";
+    addBool(j, "enabled", true, stationTxEnabled); j += ",";
+    addStr(j, "eol", true, stationEol);
+    j += "},\"raw\":[";
     for (int i = 0; i < rawCount; i++) {
       int idx = (rawHead - rawCount + i + RAW_N) % RAW_N;
       if (i) j += ",";
@@ -620,6 +987,9 @@ String buildStateJson(bool withLogs) {
       j += "{";
       addInt(j, "code", true, e->code); j += ",";
       addInt(j, "detail", true, e->detail); j += ",";
+      addInt(j, "prev", true, e->detail); j += ",";
+      addStr(j, "text", true, errorMeaningText(e->code)); j += ",";
+      addStr(j, "prev_text", true, errorMeaningText(e->detail)); j += ",";
       addInt(j, "uptime_s", true, (long)e->uptime);
       j += "}";
     }
@@ -696,9 +1066,52 @@ String binaryExtra(const char *name, const char *key, const char *devClass, cons
   return e;
 }
 
+void pubControlSwitch(const char *obj, const char *name, const char *stateKey) {
+  String topic = "homeassistant/switch/anker757_" + chipId + "/" + obj + "/config";
+  String p = "{";
+  p += "\"name\":\"" + String(name) + "\"";
+  p += ",\"uniq_id\":\"anker757_" + chipId + "_" + obj + "\"";
+  p += ",\"stat_t\":\"" + topicState + "\"";
+  p += ",\"val_tpl\":\"{{ 'ON' if value_json." + String(stateKey) + " else 'OFF' }}\"";
+  p += ",\"cmd_t\":\"" + topicCmd + "/" + obj + "\"";
+  p += ",\"pl_on\":\"ON\",\"pl_off\":\"OFF\"";
+  p += ",\"avty_t\":\"" + topicAvail + "\"";
+  p += "," + devJson();
+  p += "}";
+  if (!mqtt.publish(topic.c_str(), p.c_str(), true))
+    Serial.printf("MQTT discovery publish failed for switch %s\n", obj);
+  mqtt.loop();
+}
+
+void pubControlButton(const char *obj, const char *name) {
+  String topic = "homeassistant/button/anker757_" + chipId + "/" + obj + "/config";
+  String p = "{";
+  p += "\"name\":\"" + String(name) + "\"";
+  p += ",\"uniq_id\":\"anker757_" + chipId + "_" + obj + "\"";
+  p += ",\"cmd_t\":\"" + topicCmd + "/" + obj + "\"";
+  p += ",\"avty_t\":\"" + topicAvail + "\"";
+  p += "," + devJson();
+  p += "}";
+  if (!mqtt.publish(topic.c_str(), p.c_str(), true))
+    Serial.printf("MQTT discovery publish failed for button %s\n", obj);
+  mqtt.loop();
+}
+
+void sendControlDiscovery() {
+  // Switches (state reflected from SysSta); 12V car output omitted (ERROR:9).
+  pubControlSwitch("ctl_ac", "AC output", "ac_output");
+  pubControlSwitch("ctl_eco", "Eco mode", "eco");
+  // Momentary buttons (station commands are toggles/actions).
+  pubControlButton("ctl_lcd", "LCD toggle");
+  pubControlButton("ctl_led", "LED bar cycle");
+  pubControlButton("ctl_sos", "LED SOS");
+  pubControlButton("ctl_ping", "Ping station");
+}
+
 void sendDiscovery() {
   pubDiscovery("sensor", "soc", sensorExtra("Battery", "soc", "battery", "%", "measurement", ""));
-  pubDiscovery("sensor", "soc_raw2", sensorExtra("SOC second value", "soc_raw2", "", "", "", "diagnostic"));
+  pubDiscovery("sensor", "soc_raw2", sensorExtra("SOC second value (raw BMS SOC)", "soc_raw2", "battery", "%", "measurement", "diagnostic"));
+  pubDiscovery("sensor", "soc_bms_raw", sensorExtra("Raw BMS SOC", "soc_bms_raw", "battery", "%", "measurement", "diagnostic"));
   pubDiscovery("sensor", "full_cap", sensorExtra("Full capacity", "full_cap_mah", "", "mAh", "measurement", "diagnostic"));
   pubDiscovery("sensor", "remain_cap", sensorExtra("Remaining capacity", "remain_cap_mah", "", "mAh", "measurement", ""));
   pubDiscovery("sensor", "pack_voltage", sensorExtra("Pack voltage", "pack_v", "voltage", "V", "measurement", ""));
@@ -710,7 +1123,9 @@ void sendDiscovery() {
   pubDiscovery("sensor", "time_to_full", sensorExtra("Time to full", "time_to_full_h", "duration", "h", "measurement", ""));
   pubDiscovery("sensor", "battery_state", sensorExtra("Battery state", "battery", "", "", "", ""));
   pubDiscovery("sensor", "syssta", sensorExtra("SysSta", "syssta", "", "", "", "diagnostic"));
-  pubDiscovery("sensor", "syssta_num", sensorExtra("SysSta number", "syssta_num", "", "", "", "diagnostic"));
+  pubDiscovery("sensor", "syssta_num", sensorExtra("SysSta number (standby countdown)", "syssta_num", "", "s", "", "diagnostic"));
+  pubDiscovery("sensor", "standby_countdown", sensorExtra("Auto-standby countdown", "standby_countdown_s", "duration", "s", "measurement", ""));
+  pubDiscovery("sensor", "led_bar_mode", sensorExtra("LED light bar mode", "led_bar_mode", "", "", "", ""));
   pubDiscovery("sensor", "bms_chg_value", sensorExtra("bmsChg value", "bms_chg", "", "", "", "diagnostic"));
   pubDiscovery("sensor", "bms_dis_value", sensorExtra("bmsDis value", "bms_dis", "", "", "", "diagnostic"));
   pubDiscovery("sensor", "min_temp", sensorExtra("Min cell temperature", "min_t", "temperature", "\xC2\xB0" "C", "measurement", ""));
@@ -759,7 +1174,8 @@ void sendDiscovery() {
     e = sensorExtra("Last event", "last_event", "", "", "", "");
     e += a + ",\"json_attributes_template\":\"{{ dict(number=value_json.last_event_num, tag=value_json.last_event_tag, uptime_s=value_json.last_event_uptime_s) | tojson }}\"";
     pubDiscovery("sensor", "last_event", e);
-    pubDiscovery("sensor", "last_event_num", sensorExtra("Last event number", "last_event_num", "", "", "", "diagnostic"));
+    pubDiscovery("sensor", "last_event_num", sensorExtra("Last event number (legacy)", "last_event_num", "", "", "", "diagnostic"));
+    pubDiscovery("sensor", "last_event_syssta", sensorExtra("Last event SysSta snapshot", "last_event_syssta", "", "", "", "diagnostic"));
     pubDiscovery("sensor", "last_event_tag", sensorExtra("Last event tag", "last_event_tag", "", "", "", "diagnostic"));
     pubDiscovery("sensor", "last_event_uptime", sensorExtra("Last event uptime", "last_event_uptime_s", "duration", "s", "", "diagnostic"));
 
@@ -770,11 +1186,42 @@ void sendDiscovery() {
     pubDiscovery("sensor", "last_error", e);
     pubDiscovery("sensor", "last_error_uptime", sensorExtra("Last error uptime", "last_error_uptime_s", "duration", "s", "", "diagnostic"));
     pubDiscovery("sensor", "error_count", sensorExtra("Error count", "error_count", "", "", "total_increasing", "diagnostic"));
+    pubDiscovery("sensor", "error_code", sensorExtra("Current error code", "error_code", "", "", "", "diagnostic"));
+    pubDiscovery("sensor", "error_prev", sensorExtra("Previous error code", "error_prev", "", "", "", "diagnostic"));
+    pubDiscovery("sensor", "error_text", sensorExtra("Current error", "error_text", "", "", "", ""));
+    pubDiscovery("sensor", "error_prev_text", sensorExtra("Previous error", "error_prev_text", "", "", "", "diagnostic"));
   }
+  pubDiscovery("binary_sensor", "error_active", binaryExtra("Error active", "error_active", "problem", ""));
+  pubDiscovery("binary_sensor", "inv_otp_logged", binaryExtra("Inverter OTP (inv OTP log)", "inv_otp", "problem", "diagnostic"));
+  {
+    static const char *BIT_NAMES[] = {
+      "BMS communication fault", "DC / solar input", "Car 12 V output", "USB-C output", "USB-A output",
+      "", "AC charging (input)", "Car output requested", "AC output requested", "LCD on",
+      "Status flag b12 (always set)", "Eco mode (SysSta)", "NTC over-temp: car / DC", "NTC over-temp: USB-C port 0",
+      "NTC over-temp: USB-C port 1", "NTC over-temp: DC / MPPT", "NTC over-temp: system / fan", "NTC over-temp: channel 7",
+      "Battery full", "Firmware version display", "Inverter over-temperature"};
+    static const char *BIT_OBJS[] = {
+      "bms_comm_fault", "dc_solar_input", "car_12v_output", "usbc_output", "usba_output",
+      "", "ac_charging", "car_requested", "ac_requested", "lcd_on",
+      "ac_freq_60hz", "eco_mode", "ntc_otp_car_dc", "ntc_otp_usbc0",
+      "ntc_otp_usbc1", "ntc_otp_dc_mppt", "ntc_otp_system_fan", "ntc_otp_ch7",
+      "battery_full", "fw_version_display", "inverter_otp"};
+    for (int i = 0; i < SYS_BITS_N; i++) {
+      if (!BIT_OBJS[i][0]) continue;
+      const char *dc = "";
+      if (SYS_BITS[i].mask == 0x1 || (SYS_BITS[i].mask & 0x4F8000) || SYS_BITS[i].mask == 0x4000000) dc = "problem";
+      else if (SYS_BITS[i].mask == 0x40) dc = "battery_charging";
+      else if (SYS_BITS[i].mask == 0x4 || SYS_BITS[i].mask == 0x8) dc = "power";
+      bool diag = SYS_BITS[i].mask == 0x80 || SYS_BITS[i].mask == 0x100 || SYS_BITS[i].mask == 0x2000 ||
+                  SYS_BITS[i].mask == 0x1000 || SYS_BITS[i].mask == 0x10;
+      pubDiscovery("binary_sensor", BIT_OBJS[i], binaryExtra(BIT_NAMES[i], SYS_BITS[i].key, dc, diag ? "diagnostic" : ""));
+    }
+  }
+  pubDiscovery("binary_sensor", "ntc_otp_any", binaryExtra("NTC over-temp tripped (any channel)", "ntc_otp_any", "problem", "diagnostic"));
   pubDiscovery("binary_sensor", "ac_output", binaryExtra("AC output", "ac_output", "power", ""));
-  pubDiscovery("binary_sensor", "syssta_bit5", binaryExtra("sysSta bit5 (tentative)", "syssta_bit5", "", "diagnostic"));
-  pubDiscovery("binary_sensor", "car_output", binaryExtra("Car 12 V output (tentative)", "car_output", "", ""));
-  pubDiscovery("binary_sensor", "syssta_bit2", binaryExtra("sysSta bit2 car attempt (diagnostic)", "syssta_bit2", "", "diagnostic"));
+  pubDiscovery("binary_sensor", "syssta_bit5", binaryExtra("SysSta bit 5 = AC output", "syssta_bit5", "", "diagnostic"));
+  pubDiscovery("binary_sensor", "car_output", binaryExtra("Car requested (SysSta bit 7, legacy)", "car_output", "", "diagnostic"));
+  pubDiscovery("binary_sensor", "syssta_bit2", binaryExtra("SysSta bit 2 = car 12 V output", "syssta_bit2", "", "diagnostic"));
   Serial.println("MQTT: discovery published");
 }
 
@@ -788,6 +1235,40 @@ void publishState(bool force) {
   } else {
     Serial.printf("MQTT: state publish failed (len %u, buffer %u)\n", (unsigned)s.length(), (unsigned)mqtt.getBufferSize());
   }
+}
+
+void onMqttMessage(char *topic, byte *payload, unsigned int len) {
+  String t = topic;
+  String prefix = topicCmd + "/";
+  if (!t.startsWith(prefix)) return;
+  String obj = t.substring(prefix.length());
+  String msg;
+  msg.reserve(len);
+  for (unsigned int i = 0; i < len; i++) msg += (char)payload[i];
+  msg.trim();
+  bool on = msg.equalsIgnoreCase("ON") || msg == "1" || msg.equalsIgnoreCase("true");
+  bool off = msg.equalsIgnoreCase("OFF") || msg == "0" || msg.equalsIgnoreCase("false");
+  Serial.printf("MQTT cmd: %s = %s\n", obj.c_str(), msg.c_str());
+
+  if (obj == "ctl_ac") {
+    bool cur = st.haveSys && (st.sysSta & 0x0020);   // AC output = SysSta b5
+    if (on && !cur) sendControlCmd(0x02);
+    else if (off && cur) sendControlCmd(0x02);
+  } else if (obj == "ctl_eco") {
+    if (on) sendControlCmd(0x04);
+    else if (off) sendControlCmd(0x05);
+  } else if (obj == "ctl_lcd") {
+    sendControlCmd(0x03);
+  } else if (obj == "ctl_led") {
+    sendControlCmd(0x06);
+  } else if (obj == "ctl_sos") {
+    sendControlCmd(0x07);
+  } else if (obj == "ctl_ping") {
+    sendControlCmd(0x00);
+  } else {
+    return;
+  }
+  publishState(true);
 }
 
 void mqttLoop() {
@@ -810,6 +1291,9 @@ void mqttLoop() {
       mqttWasConnected = true;
       mqtt.publish(topicAvail.c_str(), "online", true);
       sendDiscovery();
+      sendControlDiscovery();
+      mqtt.subscribe((topicCmd + "/#").c_str());
+      Serial.printf("MQTT: subscribed to %s/#\n", topicCmd.c_str());
       publishState(true);
       mqttRetryMs = 5000;
     } else {
@@ -848,6 +1332,10 @@ void updateLed() {
   else setLed(0, 25, 0);                                         // green: ok
 }
 
+void handleHttpTx();
+void handleHttpTxEnable();
+void handleHttpControl();
+
 // ---------------- web ----------------
 WebServer server(80);
 bool webStarted = false;
@@ -878,6 +1366,10 @@ button{background:#243040;color:var(--fg);border:1px solid var(--line);border-ra
 button:hover{border-color:var(--acc)}button.danger{border-color:#5a2a2a}
 .on{color:var(--acc)}.off{color:var(--mut)}
 a{color:#58a6ff}
+.tx-form{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.tx-form input[type=text],.tx-form select{background:#0b0f13;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit}
+.tx-form input[type=text]{flex:1;min-width:180px}.tx-form button{margin:0}
+button:disabled,select:disabled{opacity:.5;cursor:default}
 </style></head><body>
 <header><h1>Anker 757 PowerHouse</h1><span id="pill">connecting…</span><span style="color:var(--mut);font-size:13px" id="age"></span></header>
 <main>
@@ -889,26 +1381,107 @@ a{color:#58a6ff}
  <div class="big"><div class="l">Time remaining</div><div class="v" id="trem">–</div><div class="s" id="treml"></div></div>
 </div>
 <section><h2>Status</h2><div class="grid" id="status"></div></section>
-<section><h2>Outputs, inverter and events</h2><div class="grid" id="extra"></div></section>
+<section><h2>Status flags (SysSta), inverter and events</h2><div class="grid" id="extra"></div></section>
 <section><h2>Recent errors (last 10)</h2><pre id="errors">(none)</pre></section>
 <section><h2>Temperatures</h2><div class="grid" id="temps"></div></section>
 <section><h2>Network</h2><div class="grid" id="net"></div>
  <div style="margin-top:12px"><button onclick="portal()">Reconfigure Wi-Fi / MQTT</button><button class="danger" onclick="reboot()">Reboot</button> <a href="/update">Firmware update</a> · <a href="/api/state">JSON</a></div>
  <div id="msg" style="color:var(--warn);margin-top:8px"></div></section>
 <section><h2>Unknown lines</h2><pre id="unk">(none)</pre></section>
+<section id="control"><h2>Station control</h2>
+ <div style="color:var(--mut);font-size:13px;margin-bottom:10px">Sends control frames to the station (TX is enabled automatically). The 12V car output is omitted (hardware fault).</div>
+ <div style="display:flex;flex-wrap:wrap;gap:8px">
+  <button onclick="ctl('ac')">AC output toggle</button>
+  <button onclick="ctl('lcd')">LCD toggle</button>
+  <button onclick="ctl('led')">LED bar cycle</button>
+  <button onclick="ctl('eco_on')">Eco on</button>
+  <button onclick="ctl('eco_off')">Eco off</button>
+  <button onclick="ctl('sos')">LED SOS</button>
+  <button onclick="ctl('ping')">Ping</button>
+ </div>
+ <div id="ctl-msg" style="color:var(--mut);margin-top:8px;overflow-wrap:anywhere"></div>
+</section>
+<section id="station-console"><h2>Station console</h2>
+ <div style="margin-bottom:10px"><label><input type="checkbox" id="tx-enable"> Enable TX (GPIO2)</label>
+ <span id="tx-state" class="off" style="margin-left:10px">disabled</span></div>
+ <form id="tx-form" class="tx-form">
+ <input id="tx-input" type="text" maxlength="256" placeholder="Command or text to send" autocomplete="off" aria-label="Data to send to station">
+ <select id="tx-eol" aria-label="Line ending"><option value="crlf">CRLF</option><option value="lf">LF</option><option value="cr">CR</option><option value="none">None</option></select>
+ <label><input type="checkbox" id="tx-hex"> Hex</label>
+ <button id="tx-send" type="submit" disabled>Send</button>
+ </form>
+ <div id="tx-msg" style="color:var(--mut);margin-top:8px;overflow-wrap:anywhere"></div>
+</section>
 <section><h2>Raw station log</h2><pre id="raw"></pre></section>
 </main>
 <script>
 const $=id=>document.getElementById(id);
 const f=(v,d,u)=>v===null||v===undefined?'–':(typeof v==='number'?v.toFixed(d):v)+(u||'');
 const yn=v=>v===null||v===undefined?'–':(v?'<span class="on">ON</span>':'<span class="off">OFF</span>');
-function kv(label,val){return '<div class="kv"><span>'+label+'</span><span>'+val+'</span></div>'}
+function kvHtml(label,html){return '<div class="kv"><span>'+esc(label)+'</span><span>'+html+'</span></div>'}
+function kv(label,val){return '<div class="kv"><span>'+esc(label)+'</span><span>'+esc(val)+'</span></div>'}
 function hrs(h){if(h===null||h===undefined)return '–';const m=Math.round(h*60);return Math.floor(m/60)+' h '+(m%60)+' min'}
+const esc=v=>v===null||v===undefined?'–':String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let txEnabled=false,txBusy=false,txGeneration=0,txLastEol=null;
+function txControls(){
+ $('tx-enable').checked=txEnabled;
+ $('tx-enable').disabled=txBusy;
+ $('tx-send').disabled=txBusy||!txEnabled;
+ $('tx-state').textContent=txEnabled?'enabled · 115200 8N1':'disabled · high-impedance input';
+ $('tx-state').className=txEnabled?'on':'off';
+}
+function syncTx(s){
+ if(txBusy||!s.tx)return;
+ txEnabled=!!s.tx.enabled;
+ if(txLastEol!==s.tx.eol){$('tx-eol').value=s.tx.eol;txLastEol=s.tx.eol;}
+ txControls();
+}
+async function txRequest(url,params){
+ if(txBusy)return;
+ txBusy=true;txGeneration++;txControls();
+ try{
+  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:params.toString()});
+  const d=await r.json();
+  if(typeof d.tx_enabled==='boolean')txEnabled=d.tx_enabled;
+  $('tx-msg').innerHTML=esc(d.ok?(url==='/api/tx'?'Sent: '+d.sent_hex:(txEnabled?'TX enabled':'TX disabled')):(d.error||('HTTP '+r.status)));
+ }catch(e){$('tx-msg').textContent='Request failed: '+e.message;}
+ finally{txBusy=false;txGeneration++;txControls();}
+ tick();
+}
+$('tx-enable').addEventListener('change',()=>{
+ const on=$('tx-enable').checked;
+ txRequest('/api/tx/enable?on='+(on?'1':'0'),new URLSearchParams());
+});
+$('tx-hex').addEventListener('change',()=>{
+ const hex=$('tx-hex').checked;
+ $('tx-input').maxLength=hex?1536:256;
+ $('tx-input').placeholder=hex?'Hex bytes, e.g. 68 65 6C 70 0D 0A':'Command or text to send';
+ $('tx-eol').disabled=hex;
+});
+$('tx-form').addEventListener('submit',e=>{
+ e.preventDefault();
+ if(!txEnabled||txBusy)return;
+ const p=new URLSearchParams();
+ if($('tx-hex').checked)p.set('hex',$('tx-input').value);
+ else{p.set('data',$('tx-input').value);p.set('eol',$('tx-eol').value);}
+ txRequest('/api/tx',p);
+});
+async function ctl(cmd){
+ $('ctl-msg').textContent='Sending '+cmd+'\u2026';
+ try{
+  const p=new URLSearchParams();p.set('cmd',cmd);
+  const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:p.toString()});
+  const d=await r.json();
+  $('ctl-msg').innerHTML=esc(d.ok?('Sent '+(d.name||cmd)+': '+d.sent_hex):(d.error||('HTTP '+r.status)));
+ }catch(e){$('ctl-msg').textContent='Request failed: '+e.message;}
+ tick();
+}
 async function tick(){
  try{
+  const generation=txGeneration;
   const r=await fetch('/api/state',{cache:'no-store'});const s=await r.json();
   $('soc').textContent=f(s.soc,0,'%');$('socbar').style.width=(s.soc||0)+'%';
-  $('batt').textContent=(s.battery||'')+(s.soc_raw2!==null?' · SOC raw2 '+s.soc_raw2:'');
+  $('batt').textContent=(s.battery||'')+(s.soc_bms_raw!==null&&s.soc_bms_raw!==undefined?' · raw BMS SOC '+s.soc_bms_raw+'%':'');
   $('power').textContent=f(s.power_w,2,' W');
   $('flow').textContent=s.curr_ma===null?'':(s.curr_ma<-50?'discharging':(s.curr_ma>50?'charging':'idle / small load'));
   $('volt').textContent=f(s.pack_v,3,' V');$('curr').textContent=f(s.curr_a,3,' A');
@@ -918,7 +1491,7 @@ async function tick(){
   else{$('trem').textContent='–';$('treml').textContent='no significant current'}
   const p=$('pill');p.textContent=s.stale?'STALE – no station data':'Live';p.style.background=s.stale?'#5a2a2a':'#1d3b28';
   $('age').textContent=s.age_ms===null?'':'last line '+(s.age_ms/1000).toFixed(1)+' s ago · uptime '+s.uptime_s+' s';
-  let st=kv('Battery state',s.battery??'–')+kv('Eco mode',yn(s.eco))+kv('SysSta',(s.syssta??'–')+' ['+(s.syssta_num??'–')+']')
+  let st=kv('Battery state',s.battery??'–')+kvHtml('Eco mode',yn(s.eco))+kv('SysSta',(s.syssta??'–')+' ['+(s.syssta_num??'–')+']')+kv('Auto-standby countdown',f(s.standby_countdown_s,0,' s'))
    +kv('bmsChg',s.bms_chg??'–')+kv('bmsDis',s.bms_dis??'–')+kv('Current',f(s.curr_ma,0,' mA'))+kv('Pack voltage',f(s.pack_mv,0,' mV'))
    +kv('Full energy (est.)',f(s.full_wh,0,' Wh'))+kv('Cycles seen',s.cycles)+kv('Lines valid / unknown',s.lines_valid+' / '+s.lines_unknown);
   $('status').innerHTML=st;
@@ -927,28 +1500,35 @@ async function tick(){
   if(s.cell_min_mv!==null)t+=kv('Min cell voltage',s.cell_min_mv+' mV');
   if(s.cell_delta_mv!==null)t+=kv('Cell delta',s.cell_delta_mv+' mV');
   for(let i=0;i<5;i++){const v=s['t'+i];if(v!==null&&v!==undefined)t+=kv('T'+i,v+' °C')}
-  (s.ntc||[]).forEach(n=>{if(n.t!==null)t+=kv('NTC '+n.i,n.t+' °C <span style="color:var(--mut)">(flag '+n.flag+')</span>')});
+  (s.ntc||[]).forEach(n=>{if(n.t!==null)t+=kvHtml('NTC '+n.i,esc(n.t+' °C ')+(n.flag?'<span style="color:var(--warn)">over-temp tripped</span>':'<span style="color:var(--mut)">normal</span>'))});
   $('temps').innerHTML=t;
-  const esc=v=>v===null||v===undefined?'–':String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
   const up=v=>{if(v===null||v===undefined)return '–';return Math.floor(v/3600)+':'+String(Math.floor(v/60)%60).padStart(2,'0')+':'+String(v%60).padStart(2,'0')};
   const ago=v=>v===null||v===undefined?'':' (uptime '+up(v)+', '+Math.max(0,s.uptime_s-v)+' s ago)';
   let xt='';
   for(let i=1;i<=3;i++)xt+=kv('Inverter temperature '+i,f(s['inv_temp_'+i],1,' °C'));
-  xt+=kv('Inverter status',esc(s.inv_status));
-  for(let i=1;i<=4;i++)xt+=kv('Inverter status code '+i,esc(s['inv_status_'+i]));
-  xt+=kv('Car output voltage (raw, unit unknown)',esc(s.car_vout));
-  let ev=kv('Last event',esc(s.last_event));
-  if(s.last_event_num!==null&&s.last_event_num!==undefined)ev+=kv('Event number',esc(s.last_event_num))+kv('Event tag',esc(s.last_event_tag))+kv('Event time','uptime '+up(s.last_event_uptime_s)+' ('+Math.max(0,s.uptime_s-s.last_event_uptime_s)+' s ago)');
-  ev+=kv('Last error',s.last_error==null?'–':esc(s.last_error)+ago(s.last_error_uptime_s))+kv('Error count',esc(s.error_count));
-  $('extra').innerHTML=kv('AC output',yn(s.ac_output))+kv('sysSta bit5 / 0x0020 (tentative)',yn(s.syssta_bit5))
-   +kv('Car 12 V output (tentative)',yn(s.car_output))+kv('sysSta bit2 / 0x0004 (diagnostic)',yn(s.syssta_bit2))+xt+ev;
-  $('errors').textContent=(s.errors&&s.errors.length)?s.errors.map(e=>'uptime '+up(e.uptime_s)+'  ERROR '+e.code+' '+e.detail).join('\n'):'(none)';
+  xt+=kv('Inverter status',s.inv_status);
+  for(let i=1;i<=4;i++)xt+=kv('Inverter status code '+i,s['inv_status_'+i]);
+  xt+=kv('Car output voltage (raw, unit unknown)',s.car_vout);
+  const flagDefs=[['bms_comm_fault','BMS comm fault'],['dc_solar_input','DC / solar input'],['car_12v_output','Car 12 V output'],['usbc_output','USB-C output'],['usba_output','USB-A output'],['ac_output','AC output'],['ac_charging','AC charging'],['car_requested','Car requested'],['ac_requested','AC requested'],['lcd_on','LCD on'],['eco_mode','Eco mode'],['battery_full','Battery full'],['inverter_otp','Inverter OTP'],['fw_version_display','FW version display'],['ntc_otp_car_dc','NTC OTP car/DC'],['ntc_otp_usbc0','NTC OTP USB-C 0'],['ntc_otp_usbc1','NTC OTP USB-C 1'],['ntc_otp_dc_mppt','NTC OTP DC/MPPT'],['ntc_otp_system_fan','NTC OTP system/fan'],['ntc_otp_ch7','NTC OTP ch 7']];
+  let fl='';
+  flagDefs.forEach(d=>{fl+=kvHtml(d[1],yn(s[d[0]]))});
+  fl+=kv('LED light bar mode',s.led_bar_mode)+kvHtml('Status bit b12 (always set)',s.ac_freq_60hz===null||s.ac_freq_60hz===undefined?'–':esc(s.ac_freq_60hz?'set':'clear'));
+  let ev=kv('Last event',s.last_event);
+  if(s.last_event_syssta!==null&&s.last_event_syssta!==undefined){ev+=kv('Event tag',s.last_event_tag)+kv('SysSta snapshot at event',s.last_event_syssta)+kv('Event time','uptime '+up(s.last_event_uptime_s)+' ('+Math.max(0,s.uptime_s-s.last_event_uptime_s)+' s ago)');
+   const on=flagDefs.filter(d=>s['last_event_'+d[0]]).map(d=>d[1]);ev+=kv('Snapshot flags',on.length?on.join(', '):'none');}
+  const errTxt=(c,t)=>c===null||c===undefined?'–':c+' – '+(t??'');
+  ev+=kv('Current error',s.error_code===null||s.error_code===undefined?'–':errTxt(s.error_code,s.error_text)+ago(s.last_error_uptime_s))+kv('Previous error',errTxt(s.error_prev,s.error_prev_text))+kv('Error count',s.error_count);
+  if(s.inv_otp!==null&&s.inv_otp!==undefined)ev+=kvHtml('Inverter OTP (inv OTP log)',yn(s.inv_otp));
+  $('extra').innerHTML=fl+xt+ev;
+  $('errors').textContent=(s.errors&&s.errors.length)?s.errors.map(e=>'uptime '+up(e.uptime_s)+'  ERROR '+e.code+' '+e.detail+'  current: '+(e.text??'')+' | previous: '+(e.prev_text??'')).join('\n'):'(none)';
   const n=s.net;
   $('net').innerHTML=kv('Wi-Fi',n.wifi_connected?('connected to '+n.ssid):'not connected')+kv('IP',n.wifi_connected?n.ip+(location.hostname.match(/^\d/)?'':' (anker757.local)'):'–')
    +kv('RSSI',n.wifi_connected?n.rssi+' dBm':'–')+kv('Setup AP',n.ap_active?'active ('+n.ap_ip+')':'off')
    +kv('MQTT broker',n.mqtt_host||'(not set)')+kv('MQTT',n.mqtt_state)+kv('Topic base',n.topic_base)+kv('Firmware',n.fw)+kv('Free heap',n.free_heap);
-  $('raw').textContent=(s.raw||[]).join('\n');
-  $('unk').textContent=(s.unknown&&s.unknown.length)?s.unknown.join('\n'):'(none)';
+  $('raw').innerHTML=(s.raw||[]).map(v=>esc(v)).join('\n');
+  $('unk').innerHTML=(s.unknown&&s.unknown.length)?s.unknown.map(v=>esc(v)).join('\n'):'(none)';
+  if(generation===txGeneration)syncTx(s);
  }catch(e){$('pill').textContent='ESP32 unreachable';$('pill').style.background='#5a2a2a'}
 }
 async function portal(){if(!confirm('Open the setup portal? The ESP32 will reboot into the "Anker757-Setup" access point.'))return;
@@ -999,6 +1579,11 @@ void startWeb() {
       else Update.printError(Serial);
     }
   });
+  const char *txHeaders[] = {"Origin"};
+  server.collectHeaders(txHeaders, 1);
+  server.on("/api/tx", HTTP_POST, handleHttpTx);
+  server.on("/api/tx/enable", HTTP_POST, handleHttpTxEnable);
+  server.on("/api/control", HTTP_POST, handleHttpControl);
   // captive portal redirects while the setup AP is up
   server.onNotFound([]() {
     if (portalRequested) {
@@ -1352,9 +1937,9 @@ void wifiDiagLoop() {
   }
 }
 
-void printSummary() {
+void printSummary(bool force) {
   static uint32_t last = 0;
-  if (millis() - last < 5000) return;
+  if (!force && millis() - last < 5000) return;
   last = millis();
   String s = "STATE ";
   s += dataStale() ? "[STALE] " : "[live] ";
@@ -1460,10 +2045,13 @@ void setup() {
   pinMode(PIN_CTR1, INPUT);
   pinMode(PIN_CTR2, INPUT);
   Serial1.setRxBufferSize(1024);
-  Serial1.begin(115200, SERIAL_8N1, PIN_STATION_TX, -1);  // RX only, TX pin disabled
+  Serial1.begin(115200, SERIAL_8N1, PIN_STATION_TX, -1);  // start RX only; TX must be explicitly enabled
+  pinMode(PIN_STATION_RX, INPUT);
+  stationTxEnabled = false;
   delay(300);
   Serial.println();
   Serial.printf("Anker 757 monitor fw %s\n", FW_VERSION);
+  Serial.println("Station TX disabled. USB commands: tx enable | tx disable | tx <text> | txhex <hex bytes> | eol crlf|lf|cr|none | ctr <1|2> <hi|lo|z> | ctr read | status");
 
   chipId = String((uint32_t)(ESP.getEfuseMac() >> 24), HEX);
   bool bootPortal = checkBootButton();
@@ -1478,6 +2066,7 @@ void setup() {
   topicBase = String(cfgDevName);
   topicState = topicBase + "/state";
   topicAvail = topicBase + "/status";
+  topicCmd = topicBase + "/cmd";
 
   pHost.setValue(cfgMqttHost, 64);
   pPort.setValue(cfgMqttPort, 6);
@@ -1533,6 +2122,7 @@ void setup() {
   mqtt.setKeepAlive(30);
   mqtt.setSocketTimeout(3);
   if (strlen(cfgMqttHost)) mqtt.setServer(cfgMqttHost, atoi(cfgMqttPort));
+  mqtt.setCallback(onMqttMessage);
 
   // WiFiManager runs its own web server on port 80 while the portal is active,
   // so our dashboard only starts once the portal is not in use.
@@ -1543,7 +2133,159 @@ void setup() {
 
 uint32_t wifiLostSince = 0;
 
+// ---------------- USB serial station commands ----------------
+String usbCmd;
+bool usbCmdOverflow = false;
+
+void printUsbTxResult(const TxResult &r) {
+  if (r.code != 200) {
+    Serial.print("TX error: ");
+    Serial.println(r.error);
+  }
+}
+
+void printTxStatus() {
+  Serial.printf("TX status: %s | GPIO2 | 115200 8N1 | eol=%s | fw=%s\n",
+                stationTxEnabled ? "enabled" : "disabled (high-Z input)",
+                stationEol.c_str(), FW_VERSION);
+}
+
+void printSummary(bool force = false);
+
+void handleUsbCommand(const String &cmd) {
+  if (!cmd.length()) return;
+  if (cmd == "tx enable") setStationTx(true);
+  else if (cmd == "tx disable") setStationTx(false);
+  else if (cmd == "tx") printUsbTxResult(sendStationText("", stationEol));
+  else if (cmd.startsWith("tx ")) printUsbTxResult(sendStationText(cmd.substring(3), stationEol));
+  else if (cmd.startsWith("txhex ")) printUsbTxResult(sendStationHex(cmd.substring(6)));
+  else if (cmd.startsWith("eol ")) {
+    String e = cmd.substring(4);
+    e.trim();
+    if (eolBytes(e)) {
+      stationEol = e;
+      Serial.print("EOL set to ");
+      Serial.println(stationEol);
+    } else Serial.println("TX error: use eol crlf|lf|cr|none");
+  } else if (cmd == "ctr" || cmd == "ctr read") {
+    Serial.printf("CTR levels: ctr1(GPIO%d)=%d ctr2(GPIO%d)=%d\n", PIN_CTR1, digitalRead(PIN_CTR1), PIN_CTR2, digitalRead(PIN_CTR2));
+  } else if (cmd.startsWith("ctr ")) {
+    // ctr <1|2> <hi|lo|z>   (z = release, high-impedance input; default at boot)
+    String a = cmd.substring(4); a.trim();
+    int sp = a.indexOf(' ');
+    int n = sp > 0 ? a.substring(0, sp).toInt() : 0;
+    String st = sp > 0 ? a.substring(sp + 1) : "";
+    st.trim();
+    int pin = n == 1 ? PIN_CTR1 : (n == 2 ? PIN_CTR2 : -1);
+    if (pin < 0 || !(st == "hi" || st == "lo" || st == "z")) {
+      Serial.println("CTR error: use ctr <1|2> <hi|lo|z> or ctr read");
+    } else {
+      if (st == "z") pinMode(pin, INPUT);
+      else { digitalWrite(pin, st == "hi" ? HIGH : LOW); pinMode(pin, OUTPUT); digitalWrite(pin, st == "hi" ? HIGH : LOW); }
+      Serial.printf("CTR%d (GPIO%d) -> %s\n", n, pin, st.c_str());
+      pushRing(rawLog, RAW_N, rawHead, rawCount, preciseStamp() + "  >> ctr" + String(n) + " " + st);
+    }
+  } else if (cmd == "status") {
+    printTxStatus();
+    printSummary(true);
+  } else {
+    Serial.println("Unknown command. Use: tx enable | tx disable | tx <text> | txhex <hex bytes> | eol crlf|lf|cr|none | ctr <1|2> <hi|lo|z> | ctr read | status");
+  }
+}
+
+void readUsbCommands() {
+  int budget = 1024;
+  while (budget-- > 0 && Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\r' || c == '\n') {
+      if (usbCmdOverflow) Serial.println("TX error: USB command too long or invalid; discarded");
+      else handleUsbCommand(usbCmd);
+      usbCmd = "";
+      usbCmdOverflow = false;
+    } else if (c == '\b' || c == 127) {
+      if (!usbCmdOverflow && usbCmd.length()) usbCmd.remove(usbCmd.length() - 1);
+    } else if (c == 0 || usbCmd.length() >= 1536) {
+      usbCmdOverflow = true;
+    } else if (!usbCmdOverflow) {
+      usbCmd += c;
+    }
+  }
+}
+
+// ---------------- HTTP station commands ----------------
+void sendTxJson(const TxResult &r) {
+  String j = "{\"ok\":";
+  j += r.code == 200 ? "true" : "false";
+  j += ",\"sent_hex\":\"" + r.sentHex + "\"";
+  j += ",\"tx_enabled\":";
+  j += stationTxEnabled ? "true" : "false";
+  if (r.error.length()) {
+    j += ",\"error\":\"" + jsonEscape(r.error) + "\"";
+  }
+  j += "}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(r.code, "application/json", j);
+}
+
+bool txCrossOrigin() {
+  String origin = server.header("Origin");
+  if (!origin.length()) return false;
+  return origin != ("http://" + server.hostHeader());
+}
+
+void handleHttpTx() {
+  if (txCrossOrigin()) { sendTxJson(txError(403, "Cross-origin request rejected")); return; }
+  bool hasData = server.hasArg("data");
+  bool hasHex = server.hasArg("hex");
+  if (hasData == hasHex) {
+    sendTxJson(txError(400, "Supply exactly one of data or hex"));
+    return;
+  }
+  String eol = server.hasArg("eol") ? server.arg("eol") : stationEol;
+  if (!eolBytes(eol)) {
+    sendTxJson(txError(400, "Invalid eol; use crlf, lf, cr or none"));
+    return;
+  }
+  if (hasHex) sendTxJson(sendStationHex(server.arg("hex")));  // raw bytes, no line ending
+  else sendTxJson(sendStationText(server.arg("data"), eol));
+}
+
+void handleHttpTxEnable() {
+  if (txCrossOrigin()) { sendTxJson(txError(403, "Cross-origin request rejected")); return; }
+  String on = server.arg("on");
+  if (!server.hasArg("on") || (on != "0" && on != "1")) {
+    sendTxJson(txError(400, "Use on=1 or on=0"));
+    return;
+  }
+  if (!setStationTx(on == "1")) sendTxJson(txError(500, "Could not change TX state"));
+  else sendTxJson(TxResult());
+}
+
+void handleHttpControl() {
+  if (txCrossOrigin()) { sendTxJson(txError(403, "Cross-origin request rejected")); return; }
+  if (!server.hasArg("cmd")) { sendTxJson(txError(400, "Missing cmd")); return; }
+  String id = server.arg("cmd");
+  for (size_t i = 0; i < CONTROL_CMD_N; i++) {
+    if (id == CONTROL_CMDS[i].id) {
+      TxResult r = sendControlCmd(CONTROL_CMDS[i].code);
+      String j = "{\"ok\":";
+      j += r.code == 200 ? "true" : "false";
+      j += ",\"sent_hex\":\"" + r.sentHex + "\"";
+      j += ",\"name\":\"" + jsonEscape(String(CONTROL_CMDS[i].name)) + "\"";
+      j += ",\"tx_enabled\":";
+      j += stationTxEnabled ? "true" : "false";
+      if (r.error.length()) j += ",\"error\":\"" + jsonEscape(r.error) + "\"";
+      j += "}";
+      server.sendHeader("Cache-Control", "no-store");
+      server.send(r.code, "application/json", j);
+      return;
+    }
+  }
+  sendTxJson(txError(400, "Unknown cmd"));
+}
+
 void loop() {
+  readUsbCommands();
   readStation();
   drainWifiDiag();
   wm.process();
